@@ -11,6 +11,7 @@ import { ErrorWithLabel } from "../../rqbit-web";
 import { useTorrentStore } from "../../stores/torrentStore";
 import { useUIStore } from "../../stores/uiStore";
 import { usePrefsStore } from "../../stores/prefsStore";
+import { useTaskStore } from "../../stores/taskStore";
 import {
   completeActionText,
   incompleteActionText,
@@ -40,7 +41,6 @@ export const DeleteTorrentModal: React.FC<{
   const [preview, setPreview] = useState<RemovePreview | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<ErrorWithLabel | null>(null);
-  const [deleting, setDeleting] = useState(false);
   // Removing without a dialog (confirmation off and nothing gets deleted).
   const [silent, setSilent] = useState(false);
 
@@ -48,44 +48,55 @@ export const DeleteTorrentModal: React.FC<{
   const refreshTorrents = useTorrentStore((state) => state.refreshTorrents);
   const clearSelection = useUIStore((state) => state.clearSelection);
   const preferences = usePrefsStore((state) => state.preferences);
+  const enqueueTask = useTaskStore((state) => state.enqueue);
 
   const close = () => {
     setError(null);
-    setDeleting(false);
     setSilent(false);
     setPreview(null);
     onHide();
   };
 
-  const removeTorrents = async (p: RemovePolicy) => {
-    setDeleting(true);
-    setError(null);
-    const errors: string[] = [];
-    for (const torrent of torrents) {
-      try {
-        if (API.remove) {
-          await API.remove(torrent.id, p);
-        } else {
-          // Old servers: only keep / delete everything.
-          await (policyDeletesFiles(p) ? API.delete : API.forget)(torrent.id);
+  const removeTorrents = (p: RemovePolicy) => {
+    const n = torrents.length;
+    const deletes = policyDeletesFiles(p);
+    const name = torrents[0]?.name || `#${torrents[0]?.id}`;
+    enqueueTask({
+      kind: "remove",
+      title: n === 1 ? `Remove ${name}` : `Remove ${n} torrents`,
+      detail: deletes ? "Files are deleted from disk" : "Files are kept",
+      total: n,
+      run: async (ctx) => {
+        const errors: string[] = [];
+        for (let i = 0; i < torrents.length; i++) {
+          await ctx.checkpoint();
+          const torrent = torrents[i];
+          try {
+            if (API.remove) {
+              await API.remove(torrent.id, p);
+            } else {
+              // Old servers: only keep / delete everything.
+              await (policyDeletesFiles(p) ? API.delete : API.forget)(
+                torrent.id,
+              );
+            }
+          } catch (e) {
+            errors.push(
+              `${torrent.name || `id=${torrent.id}`}: ${(e as any)?.text ?? e}`,
+            );
+          }
+          ctx.progress(i + 1, n, `Removed ${i + 1}/${n}`);
+          refreshTorrents();
         }
-      } catch (e) {
-        const name = torrent.name || `id=${torrent.id}`;
-        errors.push(`${name}: ${(e as any)?.text ?? e}`);
-      }
-    }
-    if (errors.length > 0) {
-      setError({
-        text: `Failed to remove ${errors.length} torrent${errors.length > 1 ? "s" : ""}`,
-        details: { text: errors.join("\n") },
-      });
-      setDeleting(false);
-      setSilent(false);
-    } else {
-      clearSelection();
-      refreshTorrents();
-      close();
-    }
+        if (errors.length > 0) {
+          throw new Error(errors.join("\n"));
+        }
+        return n === 1 ? "Removed" : `Removed ${n} torrents`;
+      },
+    });
+    clearSelection();
+    refreshTorrents();
+    close();
   };
 
   // Each time the dialog is requested: load which torrents are complete,
@@ -108,7 +119,7 @@ export const DeleteTorrentModal: React.FC<{
       setPreview(pv);
       if (!plan.confirm) {
         setSilent(true);
-        void removeTorrents(plan.policy);
+        removeTorrents(plan.policy);
       }
     };
     if (!API.removePreview) {
@@ -127,7 +138,9 @@ export const DeleteTorrentModal: React.FC<{
   }
 
   const isBulk = torrents.length > 1;
-  const title = isBulk ? `Remove ${torrents.length} torrents` : "Remove torrent";
+  const title = isBulk
+    ? `Remove ${torrents.length} torrents`
+    : "Remove torrent";
   const byId = new Map(preview?.items.map((i) => [i.id, i]) ?? []);
   const nComplete = preview?.complete ?? 0;
   const nIncomplete = preview?.incomplete ?? 0;
@@ -234,9 +247,7 @@ export const DeleteTorrentModal: React.FC<{
               <option value="keep">Keep files</option>
               <option value="delete">Delete all</option>
               <option value="finish">
-                {individual
-                  ? "Delete unfinished files"
-                  : "Finish what's done"}
+                {individual ? "Delete unfinished files" : "Finish what's done"}
               </option>
             </select>
             {(!known || nIncomplete > 0) && (
@@ -275,14 +286,13 @@ export const DeleteTorrentModal: React.FC<{
       </ModalBody>
 
       <ModalFooter>
-        {deleting && <Spinner />}
         <Button variant="cancel" onClick={close}>
           Cancel
         </Button>
         <Button
           variant="danger"
           onClick={() => removeTorrents(policy)}
-          disabled={deleting || loading}
+          disabled={loading}
         >
           {isBulk ? `Remove ${torrents.length} torrents` : "Remove torrent"}
           {deletes ? " (deletes files)" : ""}

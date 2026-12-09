@@ -705,6 +705,7 @@ impl ApiClient {
 }
 
 /// What to add.
+#[derive(Clone)]
 pub enum AddSource {
     /// Magnet link or http(s) URL of a .torrent.
     Url(String),

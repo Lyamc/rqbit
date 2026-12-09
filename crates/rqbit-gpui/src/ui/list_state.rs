@@ -444,7 +444,7 @@ pub fn plan_remove(
 }
 
 /// What "Fix errors" does for one torrent (web UI `fixErrorsSelected`).
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FixAction {
     /// Damaged files: repair them (also resumes).
     Repair,

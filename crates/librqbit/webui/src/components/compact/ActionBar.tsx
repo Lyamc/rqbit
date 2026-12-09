@@ -16,6 +16,7 @@ import { APIContext } from "../../context";
 import { useUIStore } from "../../stores/uiStore";
 import { useTorrentStore } from "../../stores/torrentStore";
 import { useErrorStore } from "../../stores/errorStore";
+import { TaskKind, useTaskStore } from "../../stores/taskStore";
 import { DeleteTorrentModal } from "../modal/DeleteTorrentModal";
 import { useKeyboardShortcuts } from "../../hooks/useKeyboardShortcuts";
 import {
@@ -53,6 +54,7 @@ export const ActionBar: React.FC<ActionBarProps> = ({ hideFilters }) => {
   const torrents = useTorrentStore((state) => state.torrents);
   const refreshTorrents = useTorrentStore((state) => state.refreshTorrents);
   const setCloseableError = useErrorStore((state) => state.setCloseableError);
+  const enqueueTask = useTaskStore((state) => state.enqueue);
 
   const [disabled, setDisabled] = useState(false);
   const [showDeleteModal, setShowDeleteModal] = useState(false);
@@ -106,68 +108,94 @@ export const ActionBar: React.FC<ActionBarProps> = ({ hideFilters }) => {
   );
   useKeyboardShortcuts(keyboardActions);
 
-  const runBulkAction = async (
+  const runBulkAction = (
     action: (id: number) => Promise<void>,
     skipState: string,
-    errorLabel: string,
+    kind: TaskKind,
+    verb: string,
   ) => {
-    setDisabled(true);
-    try {
-      for (const id of selectedTorrentIds) {
-        const torrent = getTorrentById(id);
-        if (torrent?.stats?.state === skipState) continue;
-        try {
-          await action(id);
-          refreshTorrents();
-        } catch (e) {
-          setCloseableError({
-            text: `Error ${errorLabel} torrent id=${id}`,
-            details: e as ErrorDetails,
-          });
-        }
-      }
+    const ids = Array.from(selectedTorrentIds).filter(
+      (id) => getTorrentById(id)?.stats?.state !== skipState,
+    );
+    if (ids.length === 0) {
       clearSelection();
-    } finally {
-      setDisabled(false);
+      return;
     }
+    enqueueTask({
+      kind,
+      title: `${verb} ${ids.length} torrent${ids.length === 1 ? "" : "s"}`,
+      total: ids.length,
+      run: async (ctx) => {
+        const errors: string[] = [];
+        for (let i = 0; i < ids.length; i++) {
+          await ctx.checkpoint();
+          try {
+            await action(ids[i]);
+          } catch (e) {
+            errors.push(`id=${ids[i]}: ${(e as any)?.text ?? e}`);
+          }
+          ctx.progress(i + 1, ids.length);
+          refreshTorrents();
+        }
+        if (errors.length > 0) {
+          throw new Error(errors.join("\n"));
+        }
+      },
+    });
+    clearSelection();
   };
 
   const pauseSelected = () =>
-    runBulkAction((id) => API.pause(id), STATE_PAUSED, "pausing");
+    runBulkAction((id) => API.pause(id), STATE_PAUSED, "pause", "Pause");
   const resumeSelected = () =>
-    runBulkAction((id) => API.start(id), STATE_LIVE, "starting");
+    runBulkAction((id) => API.start(id), STATE_LIVE, "resume", "Resume");
   const restartSelected = () =>
-    runBulkAction((id) => API.restart(id), "", "restarting");
+    runBulkAction((id) => API.restart(id), "", "restart", "Restart");
   // Fix errors: torrents with damaged files get "Repair damaged files" (which also
   // resumes them); other torrents in error state get the normal soft re-check.
-  const fixErrorsSelected = async () => {
-    setDisabled(true);
-    try {
-      for (const id of selectedTorrentIds) {
-        const torrent = getTorrentById(id);
-        const damaged = hasDamagedFiles(torrent?.stats?.damage);
-        if (damaged && isRepairRunning(torrent?.stats?.damage)) continue;
-        const held = hasRecoveryIssues(torrent?.stats?.damage);
-        if (!damaged && !held && torrent?.stats?.state !== STATE_ERROR)
-          continue;
-        try {
-          if (damaged && API.repairFiles) {
-            await API.repairFiles(id);
-          } else {
-            await API.fixErrors(id);
-          }
-          refreshTorrents();
-        } catch (e) {
-          setCloseableError({
-            text: `Error fixing errors on torrent id=${id}`,
-            details: e as ErrorDetails,
-          });
-        }
-      }
+  const fixErrorsSelected = () => {
+    const ids = Array.from(selectedTorrentIds).filter((id) => {
+      const torrent = getTorrentById(id);
+      const damaged = hasDamagedFiles(torrent?.stats?.damage);
+      if (damaged && isRepairRunning(torrent?.stats?.damage)) return false;
+      return (
+        damaged ||
+        hasRecoveryIssues(torrent?.stats?.damage) ||
+        torrent?.stats?.state === STATE_ERROR
+      );
+    });
+    if (ids.length === 0) {
       clearSelection();
-    } finally {
-      setDisabled(false);
+      return;
     }
+    enqueueTask({
+      kind: "fix",
+      title: `Fix ${ids.length} torrent${ids.length === 1 ? "" : "s"}`,
+      total: ids.length,
+      run: async (ctx) => {
+        const errors: string[] = [];
+        for (let i = 0; i < ids.length; i++) {
+          await ctx.checkpoint();
+          const torrent = getTorrentById(ids[i]);
+          const damaged = hasDamagedFiles(torrent?.stats?.damage);
+          try {
+            if (damaged && API.repairFiles) {
+              await API.repairFiles(ids[i]);
+            } else {
+              await API.fixErrors(ids[i]);
+            }
+          } catch (e) {
+            errors.push(`id=${ids[i]}: ${(e as any)?.text ?? e}`);
+          }
+          ctx.progress(i + 1, ids.length);
+          refreshTorrents();
+        }
+        if (errors.length > 0) {
+          throw new Error(errors.join("\n"));
+        }
+      },
+    });
+    clearSelection();
   };
 
   // Queue order (multi-select keeps relative order). Positions are persisted server-side.

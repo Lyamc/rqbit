@@ -10,6 +10,7 @@
 - **Practical file handling** — incomplete-file extension, portable file names that are valid on Windows, Linux and macOS, and adoption of partial files left by another client.
 - **Adding torrents** — magnets resolve in the background (persisted across restarts), an Add dialog whose adds start when it closes, `.zip` uploads, server-side file browsing and a JSON add body.
 - **Housekeeping** — orphan cleanup with quarantine/restore, public IP lookup, and remove policies (keep, delete, finish what's done).
+- **Non-blocking task queue** — bulk actions and adds run in a queue opened from the header: progress, reorder/pause/stop, and a rolling log of the last 100 actions, including server-side work such as rules, repairs, cleanup and removals.
 
 Everything upstream still works. New server settings live in `preferences.json` next to the session data and are edited in the web UI's **Configure** dialog, the GPUI Preferences panel, or through `GET/POST /torrents/preferences`; `GET /` on the HTTP API lists every endpoint.
 

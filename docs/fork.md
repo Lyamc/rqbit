@@ -59,8 +59,18 @@ Server settings added by the fork live in `preferences.json` (and `admin.json`, 
 - Magnet links / `#add=<magnet>` URLs: see the GPUI client and Preferences > Interface below.
 - **JSON add body**: `POST /torrents` with `Content-Type: application/json` takes `{"url": "magnet:..." | "http(s)://..."}` or `{"torrent_base64": "<.torrent bytes, base64>"}` plus any add option under its query-parameter name. See [Add torrent through HTTP API](https://github.com/ikatson/rqbit#add-torrent-through-http-api).
 
-## Compression and the torrent list stream
+## Task Center (action queue)
 
+Both UIs have a **Tasks** button in the header. Bulk actions (resume, pause, restart, fix errors) and removals are queued instead of blocking the page, and the Add window/dialog hands its adds to the queue and closes. The queue runs one task at a time:
+
+- at-a-glance progress in the header badge and the panel (per-task progress and the current step)
+- reorder queued tasks, pause a queue or a single task, stop a task (between items; add jobs are also cancelled on the server), resume all
+- finished, failed and stopped tasks stay in a rolling log of the last 100 actions (the web UI persists it, so it survives reloads)
+- the same log mirrors server-side background work reported by `GET /events`: rules firing, disk-full pauses/resumes, repairs, cleanups, removals and moves, so a problem is visible even when no UI action caused it
+
+The web UI refresh is event-driven over `/stream/torrents`; the queue is purely client-side and calls the normal API endpoints. The GPUI client uses the same model with its own panel.
+
+## Compression and the torrent list stream
 - **Responses** are compressed with gzip, brotli or zstd (level 4) when the client sends `Accept-Encoding`. Only text-like bodies (JSON, HTML, JS, CSS, wasm, SVG, playlists) of 256 bytes or more are compressed. Media files and ranged responses are never compressed, so Range requests and streaming work as before, and the GPUI bundle's precompressed files aren't compressed again. Streams (`text/event-stream`, `/stream_logs`) aren't compressed either.
 - **Request bodies** can be compressed on every endpoint: `Content-Encoding: gzip`, `deflate` (zlib), `br` or `zstd`; uncompressed requests work as before. The body is decompressed as it is read, and the endpoint's usual size limit applies to the *decompressed* size: `POST /torrents` uses `max_upload_body_size` (10 MiB by default) and the JSON endpoints use 2 MiB. Going over the limit returns `413`, data that isn't valid for its encoding returns `400`, and any other `Content-Encoding` returns `415 Unsupported Media Type` with `Accept-Encoding: gzip,deflate,br,zstd`.
 - **`GET /stream/torrents`** is the torrent list the UIs use. As a WebSocket it sends a snapshot of a lean list on connect, then one delta per tick (`?tick_ms=`, 1 s by default). A delta is a JSON merge patch carrying only added/removed torrents and the fields that changed. Messages have sequence numbers; a client that sees a gap reconnects and gets a new snapshot, and pings keep idle proxies from closing the connection. With `?enc=deflate` the messages are raw-deflate compressed with a shared window; the WebSocket library has no permessage-deflate, so this is done in the app. Without an Upgrade it is the polling fallback: `?since=<seq>&epoch=<epoch>` returns the delta since then, or a snapshot if that's too old. The auth is the same as the rest of the API. `GET /torrents?with_stats=true` is unchanged.

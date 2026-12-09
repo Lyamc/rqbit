@@ -5,6 +5,7 @@ import { ViewModeToggle } from "./ViewModeToggle";
 import { DarkMode } from "../helper/darkMode";
 import { ConfigModal } from "./config/ConfigModal";
 import { EventsButton } from "./events/EventsButton";
+import { TaskCenter } from "./tasks/TaskCenter";
 import { MdCleaningServices } from "react-icons/md";
 import { CleanupModal } from "./cleanup/CleanupModal";
 
@@ -46,6 +47,7 @@ export const SettingsButtons: React.FC<SettingsButtonsProps> = ({
           />
         </>
       )}
+      <TaskCenter />
       <EventsButton />
       <IconButton
         onClick={() => setCleanupOpen(true)}

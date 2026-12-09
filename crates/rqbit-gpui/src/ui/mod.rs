@@ -16,6 +16,7 @@ mod list_state;
 mod menus;
 mod prefs_panel;
 mod server_browser;
+mod task_center;
 mod text_input;
 mod theme;
 mod torrent_table;
@@ -180,6 +181,10 @@ pub struct RqbitWindow {
     /// Highest event seq the user has seen (persisted per server).
     events_seen: Option<u64>,
     events_task: Option<Task<()>>,
+    /// Action queue + rolling log shown in the Task Center (header).
+    tasks: task_center::Tasks,
+    tasks_open: bool,
+    tasks_feed_task: Option<Task<()>>,
     /// Footer: `/stats` and `/torrents/limits`.
     session_stats: Option<api::SessionStats>,
     limits: Option<api::LimitsConfig>,
@@ -245,6 +250,9 @@ impl RqbitWindow {
             events_summary: None,
             events_seen: None,
             events_task: None,
+            tasks: task_center::Tasks::new(),
+            tasks_open: false,
+            tasks_feed_task: None,
             session_stats: None,
             limits: None,
             public_ip: None,
@@ -317,6 +325,7 @@ impl RqbitWindow {
         self.cleanup_panel = None;
         self.events_summary = None;
         self.events_task = None;
+        self.tasks_feed_task = None;
         self.stats_task = None;
         self.session_stats = None;
         self.limits = None;
@@ -436,6 +445,45 @@ impl RqbitWindow {
                             .await;
                     }
                 }));
+                // Server-side background work in the Task Center's rolling log.
+                let events_client = client.clone();
+                self.tasks_feed_task = Some(cx.spawn(async move |this, cx| {
+                    loop {
+                        let cursor = this
+                            .update(cx, |this, _| this.tasks.last_event_seq)
+                            .ok()
+                            .flatten();
+                        let page = cx
+                            .background_executor()
+                            .spawn(events_client.get_events(&api::EventQuery {
+                                since_seq: cursor,
+                                limit: Some(if cursor.is_none() { 25 } else { 100 }),
+                                ..Default::default()
+                            }))
+                            .await;
+                        if let Ok(page) = page {
+                            let latest = page.latest_seq;
+                            let events = page.events;
+                            let alive = this
+                                .update(cx, |this, cx| {
+                                    // Newest first from the API: push oldest first so
+                                    // the newest entry ends up at the top.
+                                    for ev in events.iter().rev() {
+                                        this.tasks.push_event(ev);
+                                    }
+                                    this.tasks.last_event_seq = Some(latest);
+                                    cx.notify();
+                                })
+                                .is_ok();
+                            if !alive {
+                                return;
+                            }
+                        }
+                        cx.background_executor()
+                            .timer(EVENTS_SUMMARY_INTERVAL)
+                            .await;
+                    }
+                }));
             }
         }
         cx.notify();
@@ -481,10 +529,7 @@ impl RqbitWindow {
         clear_selection: bool,
         cx: &mut Context<Self>,
     ) {
-        let Some(client) = self.client.clone() else {
-            return;
-        };
-        let jobs: Vec<(usize, TorrentAction, FixAction)> = ids
+        let jobs: Vec<task_center::ActionJob> = ids
             .into_iter()
             .filter(|id| !self.pending.contains(id))
             .filter_map(|id| {
@@ -500,7 +545,11 @@ impl RqbitWindow {
                     TorrentAction::FixErrors => list_state::fix_action(stats) == FixAction::Skip,
                     _ => false,
                 };
-                (!skip).then(|| (id, action, list_state::fix_action(stats)))
+                (!skip).then(|| task_center::ActionJob {
+                    id,
+                    action,
+                    fix: list_state::fix_action(stats),
+                })
             })
             .collect();
         if clear_selection {
@@ -510,64 +559,161 @@ impl RqbitWindow {
             cx.notify();
             return;
         }
-        for (id, _, _) in &jobs {
-            self.pending.insert(*id);
+        self.tasks.enqueue_actions(action.verb(), jobs);
+        self.pump_tasks(cx);
+        cx.notify();
+    }
+
+    /// Runs the next queued task, one at a time, and then the next one.
+    fn pump_tasks(&mut self, cx: &mut Context<Self>) {
+        if self.tasks.running || self.tasks.paused {
+            return;
         }
-        self.bulk_busy = true;
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let Some((task_id, job)) = self.tasks.take_next() else {
+            return;
+        };
         let generation = self.generation;
         cx.spawn(async move |this, cx| {
-            let mut errors = Vec::new();
-            for (id, action, fix) in jobs {
-                let request = match action {
-                    TorrentAction::Start => client.start(id),
-                    TorrentAction::Pause => client.pause(id),
-                    TorrentAction::Restart => client.restart(id),
-                    TorrentAction::FixErrors if fix == FixAction::Repair => {
-                        client.repair_files(id, None)
-                    }
-                    TorrentAction::FixErrors => client.fix_errors(id),
-                    TorrentAction::Recheck => client.recheck(id),
-                    TorrentAction::Forget => client.forget(id),
-                    TorrentAction::Delete => client.delete(id),
-                    TorrentAction::Remove(p) => {
-                        let f = client.remove(id, Some(p));
-                        futures::FutureExt::boxed(async move { f.await.map(|_| ()) })
-                    }
-                };
-                let res = cx.background_executor().spawn(request).await;
-                if let Err(e) = res {
-                    errors.push(format!("#{id}: {e:#}"));
-                }
-                let list = cx.background_executor().spawn(client.list_torrents()).await;
-                let alive = this
-                    .update(cx, |this, cx| {
-                        if this.generation != generation {
-                            return false;
+            let mut errors: Vec<String> = Vec::new();
+            match job {
+                task_center::Job::Actions(jobs) => {
+                    let ids: Vec<usize> = jobs.iter().map(|j| j.id).collect();
+                    let _ = this.update(cx, |this, _| {
+                        for id in &ids {
+                            this.pending.insert(*id);
                         }
-                        this.pending.remove(&id);
-                        this.apply_list(list, cx);
-                        cx.notify();
-                        true
-                    })
-                    .unwrap_or(false);
-                if !alive {
-                    return;
+                    });
+                    for (i, j) in jobs.iter().enumerate() {
+                        loop {
+                            let (paused, cancelled) = this
+                                .update(cx, |this, _| {
+                                    (this.tasks.paused, this.tasks.is_cancelled(task_id))
+                                })
+                                .unwrap_or((false, true));
+                            if cancelled {
+                                break;
+                            }
+                            if !paused {
+                                break;
+                            }
+                            cx.background_executor()
+                                .timer(Duration::from_millis(100))
+                                .await;
+                        }
+                        if this
+                            .update(cx, |this, _| this.tasks.is_cancelled(task_id))
+                            .unwrap_or(true)
+                        {
+                            break;
+                        }
+                        let request = action_request(&client, j.action, j.fix, j.id);
+                        let res = cx.background_executor().spawn(request).await;
+                        if let Err(e) = res {
+                            errors.push(format!("#{}: {e:#}", j.id));
+                        }
+                        let list = cx
+                            .background_executor()
+                            .spawn(client.list_torrents())
+                            .await;
+                        let alive = this
+                            .update(cx, |this, cx| {
+                                if this.generation != generation {
+                                    return false;
+                                }
+                                this.pending.remove(&j.id);
+                                this.apply_list(list, cx);
+                                this.tasks.progress(task_id, i + 1);
+                                cx.notify();
+                                true
+                            })
+                            .unwrap_or(false);
+                        if !alive {
+                            return;
+                        }
+                    }
+                    let _ = this.update(cx, |this, _| {
+                        for id in &ids {
+                            this.pending.remove(id);
+                        }
+                    });
+                }
+                task_center::Job::Add(spec) => {
+                    let spec = *spec;
+                    let mut go = true;
+                    loop {
+                        let (paused, cancelled) = this
+                            .update(cx, |this, _| {
+                                (this.tasks.paused, this.tasks.is_cancelled(task_id))
+                            })
+                            .unwrap_or((false, true));
+                        if cancelled {
+                            go = false;
+                            break;
+                        }
+                        if !paused {
+                            break;
+                        }
+                        cx.background_executor()
+                            .timer(Duration::from_millis(100))
+                            .await;
+                    }
+                    if go {
+                        let _ = this.update(cx, |this, _| {
+                            this.tasks.set_message(task_id, "Adding…");
+                        });
+                        let job_id = spec.opts.add_job_id.clone();
+                        let res = cx
+                            .background_executor()
+                            .spawn(client.add_torrent(spec.source, &spec.opts))
+                            .await;
+                        let cancelled = this
+                            .update(cx, |this, _| this.tasks.is_cancelled(task_id))
+                            .unwrap_or(true);
+                        if cancelled {
+                            if let Some(job_id) = job_id {
+                                let _ = cx
+                                    .background_executor()
+                                    .spawn(client.cancel_add_job(&job_id))
+                                    .await;
+                            }
+                        } else {
+                            match res {
+                                Ok(r) => {
+                                    let message = if r.resolving {
+                                        "Resolving metadata"
+                                    } else {
+                                        "Added"
+                                    };
+                                    let _ = this.update(cx, |this, _| {
+                                        this.tasks.set_message(task_id, message);
+                                    });
+                                }
+                                Err(e) => errors.push(format!("{e:#}")),
+                            }
+                        }
+                        let list = cx
+                            .background_executor()
+                            .spawn(client.list_torrents())
+                            .await;
+                        let _ = this.update(cx, |this, cx| {
+                            if this.generation == generation {
+                                this.apply_list(list, cx);
+                            }
+                            cx.notify();
+                        });
+                    }
                 }
             }
-            this.update(cx, |this, cx| {
-                this.bulk_busy = false;
-                if !errors.is_empty() {
-                    this.action_error = Some(format!(
-                        "{} failed for {} torrent{}: {}",
-                        action.verb(),
-                        errors.len(),
-                        if errors.len() == 1 { "" } else { "s" },
-                        errors.join("; ")
-                    ));
-                }
+            let _ = this.update(cx, |this, cx| {
+                let cancelled = this.tasks.is_cancelled(task_id);
+                let error = (!cancelled && !errors.is_empty()).then(|| errors.join("; "));
+                this.tasks.finish(task_id, error);
+                this.pump_tasks(cx);
                 cx.notify();
-            })
-            .ok();
+            });
         })
         .detach();
         cx.notify();
@@ -1231,6 +1377,13 @@ impl RqbitWindow {
                 cx.notify();
             }
             AddPanelEvent::Added => this.refresh_now(cx),
+            AddPanelEvent::Queue(specs) => {
+                for spec in specs {
+                    this.tasks.enqueue_add(spec.clone());
+                }
+                this.pump_tasks(cx);
+                cx.notify();
+            }
         });
         self.add_panel = Some((panel.clone(), sub));
         cx.notify();
@@ -1642,6 +1795,7 @@ impl RqbitWindow {
                 ),
             )
             .child(self.render_events_button(cx))
+            .child(self.render_tasks_button(cx))
             .child(
                 widgets::button("open-cleanup", "Cleanup", self.client.is_some())
                     .tooltip(widgets::text_tooltip("Clean up orphaned downloads".into()))
@@ -1709,6 +1863,349 @@ impl RqbitWindow {
                         } else {
                             count.to_string()
                         }),
+                )
+            })
+    }
+
+    /// "Tasks" button with a badge for active work and unseen failures.
+    fn render_tasks_button(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let enabled = self.client.is_some();
+        let count = self.tasks.active_count();
+        let fail = self.tasks.unseen_failures;
+        let tip: SharedString = if fail {
+            "Tasks: some actions failed".into()
+        } else if count > 0 {
+            format!("Tasks: {count} running or queued").into()
+        } else {
+            "Tasks: action queue and recent actions".into()
+        };
+        div()
+            .relative()
+            .child(
+                widgets::button("open-tasks", "Tasks", enabled)
+                    .tooltip(widgets::text_tooltip(tip))
+                    .when(enabled, |b| {
+                        b.on_click(cx.listener(|this, _, _, cx| {
+                            this.tasks_open = !this.tasks_open;
+                            if this.tasks_open {
+                                this.tasks.mark_seen();
+                            }
+                            cx.notify();
+                        }))
+                    }),
+            )
+            .when(count > 0 || fail, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top(px(-6.))
+                        .right(px(-8.))
+                        .min_w(px(16.))
+                        .h(px(16.))
+                        .px_1()
+                        .rounded_full()
+                        .bg(if fail { theme::error() } else { theme::primary() })
+                        .text_color(gpui::white())
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(if count > 0 {
+                            count.to_string()
+                        } else {
+                            "!".to_owned()
+                        }),
+                )
+            })
+    }
+
+    fn render_tasks_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let active = self.tasks.active.len();
+        let paused = self.tasks.paused;
+        let clear_enabled = !self.tasks.history.is_empty();
+        let mut body = div().flex().flex_col().gap_1p5();
+        if active == 0 {
+            body = body.child(
+                div()
+                    .text_sm()
+                    .text_color(theme::text_muted())
+                    .child("Nothing queued. Bulk actions and adds run here instead of blocking the window."),
+            );
+        }
+        for (i, task) in self.tasks.active.iter().enumerate() {
+            body = body.child(self.render_task_row(task, i, cx));
+        }
+        body = body.child(
+            div()
+                .mt_2()
+                .text_xs()
+                .text_color(theme::text_muted())
+                .child("Recent actions"),
+        );
+        if self.tasks.history.is_empty() {
+            body = body.child(
+                div()
+                    .text_sm()
+                    .text_color(theme::text_muted())
+                    .child("Actions appear here as they finish, including server-side work such as rules, repairs and cleanup."),
+            );
+        }
+        for task in self.tasks.history.iter().take(30) {
+            body = body.child(self.render_task_history_row(task));
+        }
+        div()
+            .absolute()
+            .top(px(44.))
+            .right(px(12.))
+            .w(px(440.))
+            .max_h(px(540.))
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .rounded_lg()
+            .border_1()
+            .border_color(theme::border())
+            .bg(theme::surface())
+            .shadow_lg()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(theme::border())
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child("Tasks"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_muted())
+                            .child(format!("{active} active")),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        widgets::button("tasks-pause", if paused { "Resume all" } else { "Pause all" }, true)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.tasks.paused = !this.tasks.paused;
+                                if !this.tasks.paused {
+                                    this.pump_tasks(cx);
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        widgets::button("tasks-clear", "Clear", clear_enabled).when(
+                            clear_enabled,
+                            |b| {
+                                b.on_click(cx.listener(|this, _, _, cx| {
+                                    this.tasks.clear_finished();
+                                    cx.notify();
+                                }))
+                            },
+                        ),
+                    )
+                    .child(
+                        widgets::button("tasks-close", "×", true).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.tasks_open = false;
+                                cx.notify();
+                            }),
+                        ),
+                    ),
+            )
+            .child(
+                div()
+                    .id("tasks-body")
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_y_scroll()
+                    .p_2()
+                    .child(body),
+            )
+    }
+
+    fn render_task_row(
+        &self,
+        task: &task_center::Task,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let id = task.id;
+        let pending = matches!(
+            task.status,
+            task_center::TaskStatus::Queued | task_center::TaskStatus::Paused
+        );
+        let can_up = index > 0;
+        let can_down = index + 1 < self.tasks.active.len();
+        let status_color = match task.status {
+            task_center::TaskStatus::Failed => theme::error(),
+            task_center::TaskStatus::Cancelled => theme::text_muted(),
+            task_center::TaskStatus::Paused => theme::warning(),
+            _ => theme::text_muted(),
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_2()
+            .rounded_md()
+            .border_1()
+            .border_color(theme::border())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .w(px(58.))
+                            .flex_shrink_0()
+                            .text_color(status_color)
+                            .child(task.status.label()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .text_sm()
+                            .truncate()
+                            .child(task.title.clone()),
+                    )
+                    .when(pending, |d| {
+                        d.child(
+                            widgets::button(gpui::ElementId::NamedInteger("task-up".into(), id), "↑", can_up).when(
+                                can_up,
+                                |b| {
+                                    b.on_click(cx.listener(move |this, _, _, cx| {
+                                        this.tasks.move_task(id, -1);
+                                        cx.notify();
+                                    }))
+                                },
+                            ),
+                        )
+                        .child(
+                            widgets::button(gpui::ElementId::NamedInteger("task-down".into(), id), "↓", can_down).when(
+                                can_down,
+                                |b| {
+                                    b.on_click(cx.listener(move |this, _, _, cx| {
+                                        this.tasks.move_task(id, 1);
+                                        cx.notify();
+                                    }))
+                                },
+                            ),
+                        )
+                        .child(if task.status == task_center::TaskStatus::Paused {
+                            widgets::button(gpui::ElementId::NamedInteger("task-resume".into(), id), "Resume", true).on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.tasks.resume_task(id);
+                                    this.pump_tasks(cx);
+                                    cx.notify();
+                                }),
+                            )
+                        } else {
+                            widgets::button(gpui::ElementId::NamedInteger("task-pause".into(), id), "Pause", true).on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.tasks.pause_task(id);
+                                    cx.notify();
+                                }),
+                            )
+                        })
+                    })
+                    .child(
+                        widgets::button(gpui::ElementId::NamedInteger("task-stop".into(), id), "Stop", true).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.tasks.stop(id);
+                                this.pump_tasks(cx);
+                                cx.notify();
+                            }),
+                        ),
+                    ),
+            )
+            .when(task.total > 0, |d| {
+                d.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .child(format!("{}/{}", task.done, task.total)),
+                )
+            })
+            .when_some(task.message.clone(), |d, m| {
+                d.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .truncate()
+                        .child(m),
+                )
+            })
+            .when_some(task.error.clone(), |d, e| {
+                d.child(div().text_xs().text_color(theme::error()).child(e))
+            })
+    }
+
+    fn render_task_history_row(&self, task: &task_center::Task) -> impl IntoElement {
+        let color = match task.status {
+            task_center::TaskStatus::Failed => theme::error(),
+            task_center::TaskStatus::Done if task.severity == "warning" => theme::warning(),
+            task_center::TaskStatus::Done => theme::success(),
+            _ => theme::text_muted(),
+        };
+        let label = if task.background {
+            "server"
+        } else {
+            task.status.label()
+        };
+        div()
+            .flex()
+            .flex_col()
+            .py_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .w(px(58.))
+                            .flex_shrink_0()
+                            .text_color(color)
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .text_sm()
+                            .truncate()
+                            .child(task.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .flex_shrink_0()
+                            .text_color(theme::text_muted())
+                            .child(crate::format::format_uptime(
+                                task.finished.unwrap_or(task.created).elapsed().as_secs(),
+                            )),
+                    ),
+            )
+            .when_some(task.message.clone(), |d, m| {
+                d.child(
+                    div()
+                        .ml_2()
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .truncate()
+                        .child(m),
                 )
             })
     }
@@ -2571,6 +3068,7 @@ impl Render for RqbitWindow {
                 self.cleanup_panel.as_ref().map(|(p, _)| p.clone()),
                 |d, p| d.child(widgets::modal("cleanup-overlay", 1000., p)),
             )
+            .when(self.tasks_open, |d| d.child(self.render_tasks_panel(cx)))
             .children(self.render_confirm(cx))
             .children(self.render_category_dialog(cx))
             .children(self.render_row_menu(window, cx));
@@ -2592,6 +3090,28 @@ impl Render for RqbitWindow {
             .detach();
         }));
         root
+    }
+}
+
+fn action_request(
+    client: &ApiClient,
+    action: TorrentAction,
+    fix: FixAction,
+    id: usize,
+) -> api::ApiFuture<()> {
+    match action {
+        TorrentAction::Start => client.start(id),
+        TorrentAction::Pause => client.pause(id),
+        TorrentAction::Restart => client.restart(id),
+        TorrentAction::FixErrors if fix == FixAction::Repair => client.repair_files(id, None),
+        TorrentAction::FixErrors => client.fix_errors(id),
+        TorrentAction::Recheck => client.recheck(id),
+        TorrentAction::Forget => client.forget(id),
+        TorrentAction::Delete => client.delete(id),
+        TorrentAction::Remove(p) => {
+            let f = client.remove(id, Some(p));
+            futures::FutureExt::boxed(async move { f.await.map(|_| ()) })
+        }
     }
 }
 

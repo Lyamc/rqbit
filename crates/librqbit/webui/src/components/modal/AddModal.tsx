@@ -1,6 +1,7 @@
 import { useContext, useEffect, useMemo, useRef, useState } from "react";
 import { APIContext } from "../../context";
 import { useTorrentStore } from "../../stores/torrentStore";
+import { useTaskStore } from "../../stores/taskStore";
 import { Modal } from "./Modal";
 import { ModalBody } from "./ModalBody";
 import { ModalFooter } from "./ModalFooter";
@@ -13,7 +14,6 @@ import { FilesystemBrowser } from "../filesystem/FilesystemBrowser";
 import { StagingItem, StagingQueue } from "../add/StagingQueue";
 import { UrlLinesEditor } from "../add/UrlLinesEditor";
 import { extractTorrentSources } from "../../helper/parseTorrentSources";
-import { shouldAutoClose } from "../../helper/autoClose";
 import { addOutcome, RESOLVING_NOTE } from "../../helper/addOutcome";
 import { AddDialogSession } from "../../helper/addDialog";
 import {
@@ -27,11 +27,7 @@ import {
   AddTorrentResponse,
   FsEntry,
 } from "../../api-types";
-import {
-  BulkImportProgress,
-  BulkWorkItem,
-  runBulkQueue,
-} from "../../helper/bulkImportQueue";
+import { BulkImportProgress } from "../../helper/bulkImportQueue";
 
 const DEFAULT_CONCURRENCY = 4;
 
@@ -42,13 +38,9 @@ const DEFAULT_CONCURRENCY = 4;
 // add carries an add_job_id: the server reports what it is doing
 // (GET /add_jobs/{id}) and cancels it for real (POST .../cancel).
 const MAGNET_TIMEOUT_MS = 60_000;
-/** Close the window this long after everything was added. */
-const AUTO_CLOSE_MS = 1500;
 // Other adds can legitimately wait a long time for a disk slot while other
 // torrents are being hash-checked (reported as "waiting_for_server").
 const OTHER_TIMEOUT_MS = 15 * 60_000;
-
-const STOPPED = "Stopped";
 
 // Transfer-from-other-client folder scan limits (selected folder = depth 0).
 const MAX_TRANSFER_SCAN_DEPTH = 3;
@@ -150,6 +142,8 @@ export const AddModal: React.FC<Props> = ({
 }) => {
   const API = useContext(APIContext);
   const refreshTorrents = useTorrentStore((s) => s.refreshTorrents);
+  const enqueueTask = useTaskStore((s) => s.enqueue);
+  const pushNotice = useTaskStore((s) => s.pushNotice);
 
   const [tab, setTab] = useState<Tab>(
     initialTab ?? (initialFiles && initialFiles.length > 0 ? "upload" : "urls"),
@@ -787,11 +781,10 @@ export const AddModal: React.FC<Props> = ({
   const setItem = (id: string, patch: Partial<StagingItem>) =>
     setQueue((prev) => prev.map((i) => (i.id === id ? { ...i, ...patch } : i)));
 
-  const startImport = async () => {
-    cancelRef.current = { cancelled: false };
-    setRunning(true);
-    setProgress(null);
-
+  // The Add dialog hands the work to the global task queue and closes: the
+  // queue shows progress in the header and survives closing the page (or
+  // navigating) without blocking the dialog.
+  const startImport = () => {
     const pasted: StagingItem[] = (transferMode ? [] : pastedNotQueued).map(
       (s) => ({
         id: nextId(),
@@ -805,195 +798,115 @@ export const AddModal: React.FC<Props> = ({
     if (pasted.length > 0) setPasteText("");
 
     const workItems = [...queue.filter(isStartable), ...pasted];
+    if (workItems.length === 0) return;
 
-    // Mark them queued in UI
-    setQueue((prev) => [
-      ...prev.map((i) =>
-        workItems.some((w) => w.id === i.id)
-          ? {
-              ...i,
-              status: "pending" as const,
-              error: undefined,
-              startedAt: undefined,
-            }
-          : i,
-      ),
-      ...pasted,
-    ]);
+    const skipped = queue.filter(
+      (i) =>
+        i.status === "error" ||
+        (transferMode &&
+          (i.status === "ready" || i.status === "pending") &&
+          i.matchStatus !== "matched"),
+    ).length;
 
-    const work: BulkWorkItem<StagingItem>[] = workItems.map((i) => ({
-      id: i.id,
-      label: i.label,
-      data: i,
-    }));
-
-    try {
-      const result = await runBulkQueue({
-        items: work,
-        concurrency,
-        signal: cancelRef.current,
-        isCancel: (e) => (e as Error)?.message === STOPPED,
-        onProgress: (p) => {
-          setProgress(p);
-          setQueue((prev) => {
-            const byId = new Map(p.items.map((x) => [x.id, x]));
-            return prev.map((item) => {
-              const st = byId.get(item.id);
-              if (!st) return item;
-              const status = st.status as StagingItem["status"];
-              if (st.status === "cancelled") {
-                return { ...item, status: "cancelled", error: undefined };
-              }
-              return { ...item, status, error: st.error };
-            });
-          });
-        },
-        worker: async (item) => {
-          const adopt = transferMode && item.matchStatus === "matched";
-          const itemOpts: ItemOpts = adopt
-            ? {
-                // Reuse the other client's files in place: the server adopts
-                // unique `<name><suffix>` partials that pass a piece-hash
-                // sample, refuses files larger than the torrent expects, then
-                // hash-checks before writing.
-                overwrite: true,
-                output_folder: item.matchedPath,
-                adopt_foreign_incomplete: "auto",
-              }
-            : {
-                overwrite,
-                output_folder: outputFolder.trim() || undefined,
-              };
-          const magnet = isMagnetItem(item) && !item.file && !item.bytes;
-          const timeoutMs = magnet ? MAGNET_TIMEOUT_MS : OTHER_TIMEOUT_MS;
-          const job: InFlightAdd = {
-            jobId: newJobId(),
-            ctrl: new AbortController(),
-            outcome: null,
+    for (const item of workItems) {
+      const adopt = transferMode && item.matchStatus === "matched";
+      const opts: ItemOpts = adopt
+        ? {
+            // Reuse the other client's files in place: the server adopts
+            // unique `<name><suffix>` partials that pass a piece-hash sample,
+            // refuses files larger than the torrent expects, then hash-checks
+            // before writing.
+            overwrite: true,
+            output_folder: item.matchedPath,
+            adopt_foreign_incomplete: "auto",
+          }
+        : {
+            overwrite,
+            output_folder: outputFolder.trim() || undefined,
           };
-          itemOpts.add_job_id = job.jobId;
-          itemOpts.paused = addPaused;
-          itemOpts.add_dialog_id = dialogRef.current?.id;
-          inFlightRef.current.set(item.id, job);
+      const magnet = isMagnetItem(item) && !item.file && !item.bytes;
+      const timeoutMs = magnet ? MAGNET_TIMEOUT_MS : OTHER_TIMEOUT_MS;
+      const jobId = newJobId();
+      const addOpts: ItemOpts = {
+        ...opts,
+        add_job_id: jobId,
+        paused: addPaused,
+      };
+      if (magnet) addOpts.defer_metadata = true;
+
+      enqueueTask({
+        kind: "add",
+        title: `Add ${item.label}`,
+        detail: addPaused ? "Added paused" : undefined,
+        total: 0,
+        run: async (ctx) => {
+          const ctrl = new AbortController();
+          const cancelOnServer = () => {
+            void API.cancelAddJob?.(jobId);
+          };
+          const onAbort = () => {
+            ctrl.abort();
+            cancelOnServer();
+          };
+          ctx.signal.addEventListener("abort", onAbort, { once: true });
           let timedOut = false;
           const timer = window.setTimeout(() => {
             timedOut = true;
-            void cancelInFlight(item.id);
+            ctrl.abort();
+            cancelOnServer();
           }, timeoutMs);
-          setItem(item.id, {
-            status: "running",
-            startedAt: Date.now(),
-            serverStage: undefined,
-            stageSince: undefined,
-            note: undefined,
-            outcome: undefined,
-            addedTorrentId: undefined,
-            cancelling: false,
-          });
-          // Poll what the server is actually doing with this add.
+          // Show what the server is actually doing with this add.
           const poll = API.getAddJob
-            ? window.setInterval(async () => {
-                try {
-                  const st = await API.getAddJob!(job.jobId);
-                  if (inFlightRef.current.get(item.id) !== job) return;
-                  setItem(item.id, {
-                    serverStage: st.stage,
-                    serverStep: st.step,
-                    serverBusy: st.busy,
-                    stageSince: Date.now() - st.stage_secs * 1000,
-                  });
-                } catch {
-                  // 404 until the request reaches the server.
-                }
+            ? window.setInterval(() => {
+                API.getAddJob!(jobId)
+                  .then((st) => {
+                    if (ctrl.signal.aborted) return;
+                    const step = st.step ? ` · ${st.step}` : "";
+                    ctx.message(
+                      `${st.stage.replace(/_/g, " ")}${step}${st.busy ? " (waiting for disk)" : ""}`,
+                    );
+                  })
+                  .catch(() => {});
               }, 1000)
             : undefined;
-          if (magnet) itemOpts.defer_metadata = true;
-          const timeoutError = () =>
-            new Error(
-              `Gave up after ${formatDuration(timeoutMs)} waiting for the server; the add was cancelled (nothing added).`,
-            );
           try {
-            const res = await addOne(item, itemOpts, {
-              signal: job.ctrl.signal,
-            });
-            const outcome = addOutcome(res);
-            setItem(item.id, { outcome });
-            if (outcome === "resolving") {
-              setItem(item.id, {
-                addedTorrentId: res?.id ?? undefined,
-                note: RESOLVING_NOTE,
-              });
+            ctx.message("Sending…");
+            const res = await addOne(item, addOpts, { signal: ctrl.signal });
+            refreshTorrents();
+            if (res?.resolving) {
+              return res.id != null
+                ? `Resolving metadata (id ${res.id})`
+                : "Resolving metadata";
             }
-            if (res?.held) {
-              dialogRef.current?.noteAdded(res);
-              setItem(item.id, {
-                addedTorrentId: res.id ?? undefined,
-                note:
-                  outcome === "resolving"
-                    ? `${RESOLVING_NOTE} ${HELD_NOTE}`
-                    : HELD_NOTE,
-              });
-            }
-            if (job.outcome === "already_added") {
-              setItem(item.id, {
-                addedTorrentId: res?.id ?? job.torrentId,
-              });
-            }
-            if (adopt && API.getAddJob) {
-              try {
-                const a = (await API.getAddJob(job.jobId)).adopt;
-                const skipped = a
-                  ? a.ambiguous.length +
-                    a.rejected.length +
-                    a.skipped_target_exists.length
-                  : 0;
-                if (a && skipped > 0) {
-                  setItem(item.id, {
-                    note: `${a.renamed} partial file(s) adopted; ${skipped} left alone (ambiguous or not matching — see server log): ${[...a.ambiguous, ...a.rejected, ...a.skipped_target_exists].slice(0, 3).join("; ")}`,
-                  });
-                }
-              } catch {
-                // job pruned / older server: nothing to show
-              }
-            }
+            if (res?.held) return "Added paused";
+            return res?.id != null ? `Added (id ${res.id})` : "Added";
           } catch (e) {
-            if (job.outcome === "cancelled" || job.ctrl.signal.aborted) {
-              throw timedOut ? timeoutError() : new Error(STOPPED);
+            if (ctx.signal.aborted) throw new Error("Stopped");
+            if (timedOut) {
+              throw new Error(
+                `Gave up after ${formatDuration(timeoutMs)} waiting for the server; the add was cancelled.`,
+              );
             }
             throw e;
           } finally {
+            ctx.signal.removeEventListener("abort", onAbort);
             window.clearTimeout(timer);
             if (poll !== undefined) window.clearInterval(poll);
-            inFlightRef.current.delete(item.id);
-            setItem(item.id, { cancelling: false });
           }
         },
       });
-      setProgress(result);
-      if (result.ok > 0) {
-        refreshTorrents();
-      }
-      // Everything in the queue went in (added or already in rqbit): show
-      // "All added" briefly and close. Any error keeps the window open.
-      // (queueRef may lag the last progress update: judge this run's items by
-      // the result, and only the rest of the queue by its state.)
-      const inRun = new Set(work.map((w) => w.id));
-      const others = queueRef.current.filter((i) => !inRun.has(i.id));
-      if (
-        shouldAutoClose(
-          result,
-          others.map((i) => i.status),
-        )
-      ) {
-        setAllAdded(true);
-        autoCloseRef.current = window.setTimeout(() => {
-          autoCloseRef.current = undefined;
-          handleClose();
-        }, AUTO_CLOSE_MS);
-      }
-    } finally {
-      setRunning(false);
     }
+
+    // The queue owns the adds now; the dialog can close right away.
+    if (skipped > 0) {
+      pushNotice({
+        title: `${skipped} staged item${skipped === 1 ? " was" : "s were"} not added`,
+        message:
+          "Unmatched folders or failed items were left out; reopen Add to retry them.",
+        severity: "warning",
+      });
+    }
+    handleClose();
   };
 
   const addOne = async (

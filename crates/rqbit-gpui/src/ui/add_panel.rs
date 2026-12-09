@@ -102,6 +102,17 @@ pub enum AddPanelEvent {
     Close,
     /// At least one torrent was added (refresh the list now).
     Added,
+    /// The user pressed Add: hand these to the window's task queue and close.
+    Queue(Vec<QueuedAdd>),
+}
+
+/// One add ready to run in the background task queue (the panel closes first).
+#[derive(Clone)]
+pub struct QueuedAdd {
+    pub title: String,
+    pub detail: Option<String>,
+    pub source: AddSource,
+    pub opts: AddTorrentOpts,
 }
 
 #[derive(Clone)]
@@ -577,83 +588,55 @@ impl AddPanel {
             .count()
     }
 
+    /// Hands every ready item to the window's task queue and closes. The queue
+    /// runs them one at a time and can pause/stop them; the window stays usable.
     fn start_import(&mut self, cx: &mut Context<Self>) {
-        if self.running {
-            return;
-        }
         self.stage_pasted(cx);
-        for i in &mut self.items {
-            i.in_batch = false;
-            if i.status == ItemStatus::Ready && i.source.is_some() {
-                i.status = ItemStatus::Queued;
-                i.in_batch = true;
-                i.note = None;
+        let folder = self.output_folder.read(cx).text().trim().to_owned();
+        self.batch_output_folder = (!folder.is_empty()).then_some(folder);
+        let overwrite = self.overwrite;
+        let add_paused = self.add_paused;
+        let mut specs = Vec::new();
+        for item in &mut self.items {
+            if item.status != ItemStatus::Ready || item.source.is_none() {
+                continue;
             }
+            item.status = ItemStatus::Queued;
+            item.in_batch = true;
+            item.note = None;
+            let source = item.source.clone().expect("checked above");
+            let magnet = matches!(source, ItemSource::Url { magnet: true, .. });
+            let timeout = if magnet { MAGNET_TIMEOUT } else { OTHER_TIMEOUT };
+            let opts = AddTorrentOpts {
+                overwrite,
+                output_folder: self.batch_output_folder.clone(),
+                magnet_timeout_secs: None,
+                defer_metadata: magnet,
+                add_job_id: Some(new_job_id()),
+                // The queue's stop button cancels the server job; this only
+                // bounds a dead connection.
+                timeout: Some(timeout + Duration::from_secs(60)),
+                paused: add_paused,
+                add_dialog_id: None,
+            };
+            let src = match source {
+                ItemSource::Url { text, .. } => AddSource::Url(text),
+                ItemSource::File { bytes } => AddSource::TorrentFile(bytes.to_vec()),
+                ItemSource::ServerPath { path } => AddSource::ServerPath(path),
+            };
+            specs.push(QueuedAdd {
+                title: format!("Add {}", item.label),
+                detail: Some(item.origin.to_string()),
+                source: src,
+                opts,
+            });
         }
-        let queued = self.items.iter().filter(|i| i.in_batch).count();
-        if queued == 0 {
+        if specs.is_empty() {
             cx.notify();
             return;
         }
-        self.running = true;
-        self.stop_requested = false;
-        self.batch_added = 0;
-        self.message = None;
-        let folder = self.output_folder.read(cx).text().trim().to_owned();
-        self.batch_output_folder = (!folder.is_empty()).then_some(folder);
-        let n = self.concurrency.min(queued).max(1);
-        self.workers = n;
-        for _ in 0..n {
-            let client = self.client.clone();
-            cx.spawn(async move |this, cx| {
-                loop {
-                    let work = this
-                        .update(cx, |p, cx| {
-                            let w = p.claim_next();
-                            if let Some(w) = &w {
-                                p.spawn_job_watchers(w.key, w.job_id.clone(), w.timeout, cx);
-                                cx.notify();
-                            }
-                            w
-                        })
-                        .ok()
-                        .flatten();
-                    let Some(work) = work else { break };
-                    let res = cx.background_executor().spawn(work.fut).await;
-                    let final_stage = if res.is_ok() {
-                        cx.background_executor()
-                            .spawn(client.get_add_job(&work.job_id))
-                            .await
-                            .ok()
-                    } else {
-                        None
-                    };
-                    if this
-                        .update(cx, |p, cx| {
-                            p.finish(work.key, &work.job_id, res, final_stage, cx)
-                        })
-                        .is_err()
-                    {
-                        return;
-                    }
-                }
-                this.update(cx, |p, cx| {
-                    p.workers = p.workers.saturating_sub(1);
-                    if p.workers == 0 {
-                        p.running = false;
-                        p.stop_requested = false;
-                        if p.batch_added > 0 {
-                            cx.emit(AddPanelEvent::Added);
-                        }
-                        p.maybe_auto_close(cx);
-                    }
-                    cx.notify();
-                })
-                .ok();
-            })
-            .detach();
-        }
-        cx.notify();
+        cx.emit(AddPanelEvent::Queue(specs));
+        self.close(cx);
     }
 
     /// Every item in the queue went in (added or already in rqbit): show
