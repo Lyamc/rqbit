@@ -5,9 +5,8 @@
 //! user reorder, pause or stop queued work; finished tasks and server-side
 //! background events stay in a rolling log.
 
-use std::time::Instant;
-
 use crate::api::EventRecord;
+use crate::time::Instant;
 
 use super::{TorrentAction, add_panel::QueuedAdd, list_state::FixAction};
 
