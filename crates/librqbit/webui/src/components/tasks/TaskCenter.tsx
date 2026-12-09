@@ -57,6 +57,9 @@ function StatusIcon({ task }: { task: ActionTask }) {
       />
     );
   }
+  if (task.severity === "warning" && task.status === "done") {
+    return <BsExclamationTriangle className="w-3.5 h-3.5 text-amber-500" />;
+  }
   switch (task.status) {
     case "running":
       return spinner;
