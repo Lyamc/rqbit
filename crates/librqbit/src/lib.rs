@@ -53,6 +53,7 @@ pub mod disk_space;
 mod error;
 pub mod file_info;
 mod file_ops;
+mod filename_sanitize;
 mod adopt;
 pub mod event_log;
 pub mod repair;
@@ -117,6 +118,7 @@ pub use session::{
 };
 pub use session_admin::{AdminConfig, AdminConfigPublic, AdminConfigStore, AdminConfigUpdate};
 pub use session_preferences::{SessionPreferences, SessionPreferencesStore};
+pub use filename_sanitize::FilenameSanitization;
 pub use stream_connect::ConnectionOptions;
 pub use torrent_state::{
     ManagedTorrent, ManagedTorrentShared, ManagedTorrentState, TorrentMetadata, TorrentStats,

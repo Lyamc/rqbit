@@ -270,6 +270,9 @@ export interface AutoOrganizeFolders {
  * each file into `<completed>/<TorrentName>/` as soon as it completes. */
 export type MoveMode = "folder" | "files";
 
+/** How downloaded file names are made valid on Windows, Linux and macOS. */
+export type FilenameSanitization = "off" | "portable" | "strict";
+
 export interface SessionPreferences {
   soft_recover_on_io_error: boolean;
   /** Auto-run "Repair damaged files" when soft recovery marks a file damaged. */
@@ -295,6 +298,9 @@ export interface SessionPreferences {
   auto_organize_root?: string | null;
   auto_organize_folders?: AutoOrganizeFolders;
   incomplete_extension?: string | null;
+  /** How downloaded file names are made safe across Windows/Linux/macOS.
+   *  Applies to torrents added from now on; existing torrents keep their paths. */
+  filename_sanitization?: FilenameSanitization;
   completion_actions?: CompletionAction[];
   /** How completed torrents move: the whole folder at once when the torrent finishes
    * (default), or each file as soon as it completes. */
@@ -980,7 +986,10 @@ export interface RqbitAPI {
   updateOnlyFiles: (index: number, files: number[]) => Promise<void>;
   renameFile: (index: number, fileId: number, newPath: string) => Promise<void>;
   /** Edit the category (affects future organizing only). */
-  setCategory?: (index: number, update: CategoryUpdate) => Promise<TorrentDetails>;
+  setCategory?: (
+    index: number,
+    update: CategoryUpdate,
+  ) => Promise<TorrentDetails>;
   /** Move/copy the torrent. `into`: `destination` is the folder to put it in (a
    * multi-file torrent goes to `<destination>/<TorrentName>`). */
   relocateTorrent: (
@@ -1039,9 +1048,7 @@ export interface RqbitAPI {
     batch: string,
     items?: number[],
   ) => Promise<{ results: CleanupItemResult[] }>;
-  cleanupPurge?: (
-    batch: string,
-  ) => Promise<{ items: number; bytes: number }>;
+  cleanupPurge?: (batch: string) => Promise<{ items: number; bytes: number }>;
   recheck?: (index: number) => Promise<void>;
   getTorrentRules?: (index: number) => Promise<TorrentRulesView>;
   setTorrentRules?: (

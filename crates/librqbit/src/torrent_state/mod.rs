@@ -436,25 +436,46 @@ impl ManagedTorrent {
 
     fn layout_with(&self, metadata: &TorrentMetadata) -> TorrentLayout {
         let multi = metadata.file_infos.len() >= 2;
-        let name = metadata
+        let raw_name = metadata
             .info
             .name()
             .map(|n| n.into_owned())
             .or_else(|| self.shared.magnet_name.clone())
             .unwrap_or_default();
         // A usable folder name: one normal path component.
-        let leaf_ok = !name.is_empty()
-            && Path::new(&name).components().count() == 1
+        let leaf_ok = !raw_name.is_empty()
+            && Path::new(&raw_name).components().count() == 1
             && matches!(
-                Path::new(&name).components().next(),
+                Path::new(&raw_name).components().next(),
                 Some(std::path::Component::Normal(_))
             );
-        let folder_name = if leaf_ok {
-            name.clone()
-        } else {
-            self.shared.info_hash.as_string()
-        };
         let out = self.shared.output_folder();
+        let mode = self
+            .shared
+            .session
+            .upgrade()
+            .map(|s| s.preferences.filename_sanitization())
+            .unwrap_or_default();
+        let portable_name = if mode.is_off() {
+            raw_name.clone()
+        } else {
+            crate::filename_sanitize::sanitize_relative_path(mode, Path::new(&raw_name))
+                .to_string_lossy()
+                .into_owned()
+        };
+        let folder_name = if !leaf_ok {
+            self.shared.info_hash.as_string()
+        } else if out
+            .file_name()
+            .map(|f| f.to_string_lossy().as_ref() == raw_name.as_str())
+            == Some(true)
+        {
+            // Restored/older torrents keep the folder they were created with.
+            raw_name
+        } else {
+            // New torrents get the portable name the folder is actually created under.
+            portable_name
+        };
         let session_root = self
             .shared
             .session

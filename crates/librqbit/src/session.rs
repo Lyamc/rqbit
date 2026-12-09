@@ -19,6 +19,7 @@ use crate::{
     create_torrent,
     create_torrent_file::CreateTorrentResult,
     dht_utils::{ReadMetainfoResult, read_metainfo_from_peer_receiver},
+    filename_sanitize::{sanitize_file_renames, sanitize_relative_path},
     ip_ranges::IpRanges,
     limits::{Limits, LimitsConfig, load_persisted_limits, save_persisted_limits},
     listen::{Accept, ListenerOptions},
@@ -1631,10 +1632,24 @@ impl Session {
         )?;
 
         let output_folder = match (opts.output_folder, opts.sub_folder) {
-            (None, None) => self.output_folder.join(
-                self.get_default_subfolder_for_torrent(&metadata.info, name.as_deref())?
-                    .unwrap_or_default(),
-            ),
+            (None, None) => {
+                let subfolder = self
+                    .get_default_subfolder_for_torrent(&metadata.info, name.as_deref())?;
+                // The folder named after the torrent is created on disk too, so it
+                // gets the same cross-platform treatment as the files inside it.
+                let mode = self.preferences.filename_sanitization();
+                let subfolder = match subfolder {
+                    Some(p)
+                        if !opts.restored
+                            && opts.adopt_foreign_incomplete.is_none()
+                            && !mode.is_off() =>
+                    {
+                        Some(sanitize_relative_path(mode, &p))
+                    }
+                    other => other,
+                };
+                self.output_folder.join(subfolder.unwrap_or_default())
+            }
             (Some(o), None) => PathBuf::from(o),
             (Some(_), Some(_)) => {
                 bail!("you can't provide both output_folder and sub_folder")
@@ -1842,6 +1857,33 @@ impl Session {
             let peer_opts = this.merge_peer_opts(opts.peer_opts);
             let metadata = Arc::new(metadata);
             let mut file_renames = opts.file_renames.clone().unwrap_or_default();
+            // Make the file names safe on Windows, Linux and macOS before anything is
+            // written. Restored torrents keep the names they were added with (their
+            // renames are persisted), and adopting another client's files has to keep
+            // that client's names to find them.
+            if !opts.restored && opts.adopt_foreign_incomplete.is_none() {
+                let mode = this.preferences.filename_sanitization();
+                if !mode.is_off() {
+                    let infos: Vec<(usize, PathBuf, bool)> = metadata
+                        .file_infos
+                        .iter()
+                        .enumerate()
+                        .map(|(i, fi)| (i, fi.relative_filename.clone(), fi.attrs.padding))
+                        .collect();
+                    let sanitized = sanitize_file_renames(mode, &infos, &file_renames);
+                    let changed = sanitized
+                        .iter()
+                        .filter(|(id, p)| file_renames.get(id) != Some(p))
+                        .count();
+                    if changed > 0 {
+                        debug!(
+                            ?info_hash,
+                            changed, "adjusted file names for cross-platform compatibility"
+                        );
+                    }
+                    file_renames = sanitized;
+                }
+            }
             // A restored torrent's renames say where its files are (e.g. the extension
             // was already dropped on completion); adding it again would point at files
             // that don't exist.
@@ -2095,7 +2137,11 @@ impl Session {
             (Err(e), true) => return Err(e).context("torrent deleted, but could not delete files"),
             (Ok(storage), true) => {
                 debug!("will delete files");
-                remove_files_and_dirs(&metadata.file_infos, &storage);
+                remove_files_and_dirs(
+                    &metadata.file_infos,
+                    &storage,
+                    &removed.file_renames(),
+                );
                 if removed.shared().output_folder() != self.output_folder
                     && let Err(e) = storage.remove_directory_if_empty(Path::new(""))
                 {
@@ -2585,7 +2631,12 @@ impl Session {
                     let (seq, fl) = d::effective_file(&e, &t, id);
                     d::FileOrderView {
                         id,
-                        name: fi.relative_filename.to_string_lossy().into_owned(),
+                        name: handle
+                            .shared()
+                            .file_rename(id)
+                            .unwrap_or_else(|| fi.relative_filename.clone())
+                            .to_string_lossy()
+                            .into_owned(),
                         sequential: seq,
                         first_last_first: fl,
                         override_: t.files.get(&id).copied().unwrap_or_default(),
@@ -3460,21 +3511,29 @@ pub(crate) struct ResolveMagnetResult {
     pub seen_peers: Vec<SocketAddr>,
 }
 
-fn remove_files_and_dirs(infos: &FileInfos, files: &dyn TorrentStorage) {
-    let mut all_dirs = HashSet::new();
+fn remove_files_and_dirs(
+    infos: &FileInfos,
+    files: &dyn TorrentStorage,
+    renames: &std::collections::HashMap<usize, PathBuf>,
+) {
+    let mut all_dirs: HashSet<PathBuf> = HashSet::new();
     for (id, fi) in infos.iter().enumerate() {
         if fi.attrs.padding {
             continue;
         }
-        let mut fname = &*fi.relative_filename;
-        if let Err(e) = files.remove_file(id, fname) {
-            warn!(?fi.relative_filename, error=?e, "could not delete file");
+        let path = renames
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| fi.relative_filename.clone());
+        if let Err(e) = files.remove_file(id, &path) {
+            warn!(?path, error=?e, "could not delete file");
         } else {
-            debug!(?fi.relative_filename, "deleted the file")
+            debug!(?path, "deleted the file")
         }
+        let mut fname = path.as_path();
         while let Some(parent) = fname.parent() {
             if parent != Path::new("") {
-                all_dirs.insert(parent);
+                all_dirs.insert(parent.to_path_buf());
             }
             fname = parent;
         }
@@ -3486,7 +3545,7 @@ fn remove_files_and_dirs(infos: &FileInfos, files: &dyn TorrentStorage) {
         v
     };
     for dir in all_dirs {
-        if let Err(e) = files.remove_directory_if_empty(dir) {
+        if let Err(e) = files.remove_directory_if_empty(&dir) {
             warn!("error removing {dir:?}: {e:#}");
         } else {
             debug!("removed {dir:?}")

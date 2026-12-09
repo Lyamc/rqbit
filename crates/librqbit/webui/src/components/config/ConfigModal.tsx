@@ -48,6 +48,7 @@ const defaultPreferences = (): SessionPreferences => ({
   auto_organize_root: "",
   auto_organize_folders: { ...DEFAULT_ORGANIZE_FOLDERS },
   incomplete_extension: "",
+  filename_sanitization: "portable",
   completion_actions: [],
   move_mode: "folder",
   peer_limit: null,
@@ -96,11 +97,7 @@ export const ConfigModal: React.FC<ConfigModalProps> = ({
       setLoading(true);
       setError(null);
       setAdminPatch({});
-      Promise.all([
-        API.getLimits(),
-        API.getPreferences(),
-        API.getAdminStatus(),
-      ])
+      Promise.all([API.getLimits(), API.getPreferences(), API.getAdminStatus()])
         .then(([config, prefs, status]) => {
           setLimits(config);
           setPreferences({
@@ -135,18 +132,21 @@ export const ConfigModal: React.FC<ConfigModalProps> = ({
       ) => {
         next[key] = value;
       };
-      if (patch.listen_port !== undefined) assign("listen_port", patch.listen_port);
+      if (patch.listen_port !== undefined)
+        assign("listen_port", patch.listen_port);
       if (patch.clear_listen_port) assign("listen_port", null);
       if (patch.announce_port !== undefined)
         assign("announce_port", patch.announce_port);
       if (patch.clear_announce_port) assign("announce_port", null);
-      if (patch.disable_dht !== undefined) assign("disable_dht", patch.disable_dht);
+      if (patch.disable_dht !== undefined)
+        assign("disable_dht", patch.disable_dht);
       if (patch.clear_disable_dht) assign("disable_dht", null);
       if (patch.disable_dht_persistence !== undefined)
         assign("disable_dht_persistence", patch.disable_dht_persistence);
       if (patch.clear_disable_dht_persistence)
         assign("disable_dht_persistence", null);
-      if (patch.disable_lsd !== undefined) assign("disable_lsd", patch.disable_lsd);
+      if (patch.disable_lsd !== undefined)
+        assign("disable_lsd", patch.disable_lsd);
       if (patch.clear_disable_lsd) assign("disable_lsd", null);
       if (patch.disable_trackers !== undefined)
         assign("disable_trackers", patch.disable_trackers);
@@ -170,7 +170,8 @@ export const ConfigModal: React.FC<ConfigModalProps> = ({
       if (patch.clear_ipv4_only) assign("ipv4_only", null);
       if (patch.bind_device !== undefined)
         assign("bind_device", patch.bind_device || null);
-      if (patch.peer_limit !== undefined) assign("peer_limit", patch.peer_limit);
+      if (patch.peer_limit !== undefined)
+        assign("peer_limit", patch.peer_limit);
       if (patch.clear_peer_limit) assign("peer_limit", null);
       if (patch.concurrent_init_limit !== undefined)
         assign("concurrent_init_limit", patch.concurrent_init_limit);
@@ -191,7 +192,8 @@ export const ConfigModal: React.FC<ConfigModalProps> = ({
         assign("blocklist_url", patch.blocklist_url || null);
       if (patch.allowlist_url !== undefined)
         assign("allowlist_url", patch.allowlist_url || null);
-      if (patch.fastresume !== undefined) assign("fastresume", patch.fastresume);
+      if (patch.fastresume !== undefined)
+        assign("fastresume", patch.fastresume);
       if (patch.clear_fastresume) assign("fastresume", null);
       return next;
     });
@@ -274,9 +276,7 @@ export const ConfigModal: React.FC<ConfigModalProps> = ({
         {
           id: "connection",
           label: "Connection",
-          content: (
-            <ConnectionTab admin={adminView} onPatch={patchAdmin} />
-          ),
+          content: <ConnectionTab admin={adminView} onPatch={patchAdmin} />,
         },
         {
           id: "bittorrent",

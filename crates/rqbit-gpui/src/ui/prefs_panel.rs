@@ -115,6 +115,11 @@ const MOVE_MODES: &[(&str, &str)] = &[
     ("folder", "Move the whole folder at once"),
     ("files", "Move files individually as they complete"),
 ];
+const FILENAME_SANITIZATION: &[(&str, &str)] = &[
+    ("portable", "Portable: safe on Windows, Linux and macOS"),
+    ("strict", "Strict: also replace non-ASCII characters"),
+    ("off", "Off: keep the torrent's names"),
+];
 const COMPLETE_ACTIONS: &[(&str, &str)] = &[("keep", "Keep files"), ("delete", "Delete files")];
 const INCOMPLETE_ACTIONS: &[(&str, &str)] = &[
     ("keep", "Keep files"),
@@ -1193,6 +1198,15 @@ impl PrefsPanel {
             "(none)",
             &mut rows,
             cx,
+        );
+        choicef(
+            Downloads,
+            "filename_sanitization",
+            "Downloaded file names",
+            "Adjusts names of torrents added from now on so they are valid on Windows, Linux and macOS: characters those systems reject become \"_\", reserved names (CON, NUL, ...) and trailing dots/spaces are fixed, over-long names are shortened and case collisions are disambiguated. Existing torrents, and files taken over from another client, keep their names.",
+            FILENAME_SANITIZATION,
+            "portable",
+            &mut rows,
         );
         h(&mut rows, Downloads, "Download order (defaults)");
         note(

@@ -158,20 +158,20 @@ pub fn split_files(files: &[FileView]) -> (Vec<usize>, Vec<usize>) {
 }
 
 /// On-disk candidates (relative to the output folder) that belong to a file of the torrent:
-/// the path the torrent writes to (its rename, e.g. with an incomplete extension), and the
-/// original name + incomplete extension. The original name itself is only included when the
-/// file has no rename (then it *is* the path the torrent writes to).
+/// the path the torrent writes to (its rename, e.g. with an incomplete extension), plus
+/// that same path with the incomplete extension when it doesn't carry it already.
 pub fn file_candidates(original: &Path, rename: Option<&Path>, ext: Option<&str>) -> Vec<PathBuf> {
-    let mut out = Vec::new();
     let current = rename.unwrap_or(original).to_path_buf();
-    out.push(current.clone());
-    if let Some(ext) = ext.map(str::trim).filter(|e| !e.is_empty()) {
-        let mut os = original.as_os_str().to_owned();
+    let mut out = vec![current.clone()];
+    if let Some(ext) = ext.map(str::trim).filter(|e| !e.is_empty())
+        && !current.to_string_lossy().ends_with(ext)
+    {
+        // The incomplete suffix is appended to where the file actually is (the
+        // rename), not to the torrent's original name. A rename that already
+        // carries the suffix is the only candidate.
+        let mut os = current.into_os_string();
         os.push(ext);
-        let with_ext = PathBuf::from(os);
-        if with_ext != current {
-            out.push(with_ext);
-        }
+        out.push(PathBuf::from(os));
     }
     out.retain(|p| is_safe_relative(p));
     out

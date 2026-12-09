@@ -4,6 +4,7 @@ import { FormCheckbox } from "../forms/FormCheckbox";
 import { FormInput } from "../forms/FormInput";
 import {
   DownloadOrderDefaults,
+  FilenameSanitization,
   FileOrder,
   SessionPreferences,
 } from "../../api-types";
@@ -164,6 +165,41 @@ export const DownloadsTab: React.FC<DownloadsTabProps> = ({
             onChange({ incomplete_extension: e.target.value || null })
           }
         />
+      </Fieldset>
+
+      <Fieldset label="File names">
+        <div className="flex flex-col gap-1 mb-2">
+          <label htmlFor="filename_sanitization" className="text-sm">
+            Downloaded file names
+          </label>
+          <select
+            id="filename_sanitization"
+            name="filename_sanitization"
+            className="w-full bg-surface border border-divider rounded px-2 py-1.5 text-sm"
+            value={preferences.filename_sanitization ?? "portable"}
+            onChange={(e) =>
+              onChange({
+                filename_sanitization: e.target.value as FilenameSanitization,
+              })
+            }
+          >
+            <option value="portable">
+              Portable (default): valid on Windows, Linux and macOS
+            </option>
+            <option value="strict">
+              Strict: also replace non-ASCII characters
+            </option>
+            <option value="off">Off: keep the torrent&apos;s names</option>
+          </select>
+          <p className="text-sm text-tertiary">
+            For torrents added from now on: characters Windows or macOS reject
+            become &quot;_&quot;, reserved names (CON, NUL, ...) and trailing
+            dots/spaces are fixed, over-long names are shortened, and names that
+            would collide on a case-insensitive filesystem are disambiguated.
+            Existing torrents keep their paths, as does taking over files from
+            another client.
+          </p>
+        </div>
       </Fieldset>
 
       <p className="text-sm text-tertiary">

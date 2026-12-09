@@ -113,6 +113,12 @@ pub struct SessionPreferences {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub incomplete_extension: Option<String>,
 
+    /// How downloaded file names are adjusted so they are valid on Windows, Linux and
+    /// macOS. Applies to torrents added from now on; existing torrents keep the names
+    /// they were added with. **On by default** (`portable`).
+    #[serde(default)]
+    pub filename_sanitization: crate::FilenameSanitization,
+
     /// Ordered on-complete pipeline. When non-empty, this is the sole source of actions
     /// (legacy hook/move fields and the auto_organize/incomplete toggles are ignored for
     /// execution — configure them as explicit actions instead). When empty, actions are
@@ -250,6 +256,7 @@ impl Default for SessionPreferences {
             auto_organize_root: None,
             auto_organize_folders: AutoOrganizeFolders::default(),
             incomplete_extension: None,
+            filename_sanitization: crate::FilenameSanitization::Portable,
             completion_actions: Vec::new(),
             peer_limit: None,
             confirm_remove: true,
@@ -459,6 +466,11 @@ impl SessionPreferencesStore {
             .map(|s| s.to_owned())
     }
 
+    /// How file names of newly added torrents are made cross-platform safe.
+    pub fn filename_sanitization(&self) -> crate::FilenameSanitization {
+        self.prefs.read().filename_sanitization
+    }
+
     pub async fn update(&self, prefs: SessionPreferences) -> anyhow::Result<()> {
         let prefs = prefs.sanitize();
         self.soft_recover_on_io_error
@@ -664,5 +676,28 @@ mod move_mode_tests {
         assert_eq!(serde_json::to_value(&p).unwrap()["move_mode"], "folder");
         let p: SessionPreferences = serde_json::from_str(r#"{"move_mode":"files"}"#).unwrap();
         assert_eq!(p.move_mode, MoveMode::Files);
+    }
+}
+
+#[cfg(test)]
+mod filename_sanitization_tests {
+    use super::*;
+
+    #[test]
+    fn defaults_to_portable_and_round_trips() {
+        let p: SessionPreferences = serde_json::from_str("{}").unwrap();
+        assert_eq!(p.filename_sanitization, crate::FilenameSanitization::Portable);
+        assert_eq!(
+            serde_json::to_value(&p).unwrap()["filename_sanitization"],
+            "portable"
+        );
+
+        let p: SessionPreferences =
+            serde_json::from_str(r#"{"filename_sanitization":"off"}"#).unwrap();
+        assert!(p.filename_sanitization.is_off());
+
+        let p: SessionPreferences =
+            serde_json::from_str(r#"{"filename_sanitization":"strict"}"#).unwrap();
+        assert_eq!(p.filename_sanitization, crate::FilenameSanitization::Strict);
     }
 }
