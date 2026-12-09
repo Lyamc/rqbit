@@ -192,19 +192,25 @@ mod tests {
 
     #[test]
     fn detects_disk_full_in_chain() {
+        let e: anyhow::Result<()> = Err(io::Error::from(io::ErrorKind::StorageFull)).context("x");
+        assert!(is_disk_full(&e.unwrap_err()));
+        assert!(is_disk_full_text(
+            "error writing to file 0 (\"a\"): error calling pwritev: ENOSPC: No space left on device"
+        ));
+        assert!(!is_disk_full_text("EIO: Input/output error"));
+    }
+
+    // nix::errno and libc::EDQUOT only exist on unix.
+    #[cfg(unix)]
+    #[test]
+    fn detects_unix_errno_disk_full() {
         let e = anyhow::Error::from(nix::errno::Errno::ENOSPC).context("error calling pwritev");
         assert!(is_disk_full(&e));
         let e = anyhow::Error::from(io::Error::from_raw_os_error(libc::EDQUOT))
             .context("error writing to file 0");
         assert!(is_disk_full(&e));
-        let e: anyhow::Result<()> = Err(io::Error::from(io::ErrorKind::StorageFull)).context("x");
-        assert!(is_disk_full(&e.unwrap_err()));
         let e = anyhow::Error::from(nix::errno::Errno::EIO).context("error calling pwritev");
         assert!(!is_disk_full(&e));
-        assert!(is_disk_full_text(
-            "error writing to file 0 (\"a\"): error calling pwritev: ENOSPC: No space left on device"
-        ));
-        assert!(!is_disk_full_text("EIO: Input/output error"));
     }
 
     #[test]

@@ -1824,6 +1824,12 @@ impl Session {
             } else {
                 id
             };
+            if let Some(existing) = g.torrents.get(&id) {
+                bail!(
+                    "torrent id {id} is already used by a different torrent {:?}",
+                    existing.info_hash()
+                );
+            }
             if !job.try_commit(id) {
                 bail!("add cancelled before the torrent was committed");
             }
