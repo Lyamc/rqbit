@@ -313,7 +313,8 @@ export const useTaskStore = create<TaskStore>((set, get) => {
 
     pauseTask: (id) => {
       const rt = runtimes.get(id);
-      if (!rt || rt.cancelled) return;
+      const task = get().active.find((t) => t.id === id);
+      if (!rt || rt.cancelled || task?.status !== "queued") return;
       rt.paused = true;
       wake(rt);
       update(id, { status: "paused" });
@@ -321,7 +322,8 @@ export const useTaskStore = create<TaskStore>((set, get) => {
 
     resumeTask: (id) => {
       const rt = runtimes.get(id);
-      if (!rt || rt.cancelled) return;
+      const task = get().active.find((t) => t.id === id);
+      if (!rt || rt.cancelled || task?.status !== "paused") return;
       rt.paused = false;
       wake(rt);
       update(id, { status: "queued" });
