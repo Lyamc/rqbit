@@ -22,6 +22,7 @@ use librqbit::{
     },
     dht::DhtPersistenceConfig,
     http_api_types::{PeerStatsFilter, PeerStatsSnapshot},
+    remove_policy::RemoveOrigin,
     session_stats::snapshot::SessionStatsSnapshot,
     tracing_subscriber_config_utils::{InitLoggingOptions, InitLoggingResult, init_logging},
 };
@@ -366,7 +367,10 @@ async fn torrent_action_delete(
     state: tauri::State<'_, State>,
     id: TorrentIdOrHash,
 ) -> Result<EmptyJsonResponse, ApiError> {
-    state.api()?.api_torrent_action_delete(id).await
+    state
+        .api()?
+        .api_torrent_action_delete(id, RemoveOrigin::manual("desktop app"))
+        .await
 }
 
 #[tauri::command]
@@ -382,7 +386,10 @@ async fn torrent_action_forget(
     state: tauri::State<'_, State>,
     id: TorrentIdOrHash,
 ) -> Result<EmptyJsonResponse, ApiError> {
-    state.api()?.api_torrent_action_forget(id).await
+    state
+        .api()?
+        .api_torrent_action_forget(id, RemoveOrigin::manual("desktop app"))
+        .await
 }
 
 #[tauri::command]
